@@ -1,0 +1,9 @@
+pillow
+exifread
+piexif
+python-docx
+pikepdf
+PyPDF2
+python-magic
+openpyxl
+flask
