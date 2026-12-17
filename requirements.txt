@@ -1,9 +1,8 @@
-pillow
-exifread
-piexif
-python-docx
-pikepdf
-PyPDF2
-python-magic
-openpyxl
-flask
+Pillow>=10.2,<14
+ExifRead>=3.0,<4
+python-docx>=1.1,<2
+pikepdf>=9,<11
+openpyxl>=3.1,<4
+Flask>=3.0,<4
+pillow-heif>=0.16,<2
+gunicorn>=22,<24

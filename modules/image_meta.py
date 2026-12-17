@@ -1,107 +1,135 @@
-"""
-image_meta.py — EXIF / GPS metadata extraction for OSINT-style image forensics.
+"""EXIF/GPS extraction plus bounded image triage features."""
+from __future__ import annotations
 
-Pulls camera make/model, software used, timestamps, and GPS coordinates
-(converted from EXIF's DMS format to decimal degrees). No live reverse-geocoding
-API call is made by default (keeps the tool offline-friendly and avoids
-leaking evidence file details to a third-party service) — but a Google Maps
-link is generated so the investigator can manually verify the location.
-"""
 import exifread
-from PIL import Image
+from PIL import Image, ExifTags
 from PIL.ExifTags import TAGS, GPSTAGS
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pillow_heif = None
+
+
+def _as_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        numerator = getattr(value, "numerator", None)
+        denominator = getattr(value, "denominator", None)
+        if numerator is not None and denominator:
+            return float(numerator) / float(denominator)
+        raise
 
 
 def _dms_to_decimal(dms, ref):
     """Convert EXIF degrees/minutes/seconds to signed decimal degrees."""
-    degrees = float(dms[0])
-    minutes = float(dms[1])
-    seconds = float(dms[2])
+    degrees, minutes, seconds = (_as_float(part) for part in dms)
+    if not (0 <= minutes < 60 and 0 <= seconds < 60):
+        raise ValueError("GPS minutes/seconds are outside valid ranges")
     decimal = degrees + (minutes / 60.0) + (seconds / 3600.0)
     if ref in ("S", "W"):
         decimal = -decimal
     return round(decimal, 6)
 
 
-def extract_gps(exif_data):
-    """Extract and convert GPS info from a Pillow EXIF dict, if present."""
-    gps_info = {}
-    for tag_id, value in exif_data.items():
-        tag = TAGS.get(tag_id, tag_id)
-        if tag == "GPSInfo":
-            for gps_tag_id in value:
-                sub_tag = GPSTAGS.get(gps_tag_id, gps_tag_id)
-                gps_info[sub_tag] = value[gps_tag_id]
-
+def extract_gps(gps_info):
+    """Convert a Pillow GPS IFD mapping into normalized coordinates."""
     if not gps_info:
         return None
-
     try:
-        lat = _dms_to_decimal(gps_info["GPSLatitude"], gps_info.get("GPSLatitudeRef", "N"))
-        lon = _dms_to_decimal(gps_info["GPSLongitude"], gps_info.get("GPSLongitudeRef", "E"))
+        lat_ref = str(gps_info.get("GPSLatitudeRef", "N")).upper()
+        lon_ref = str(gps_info.get("GPSLongitudeRef", "E")).upper()
+        if lat_ref not in {"N", "S"} or lon_ref not in {"E", "W"}:
+            raise ValueError("Invalid GPS reference direction")
+        lat = _dms_to_decimal(gps_info["GPSLatitude"], lat_ref)
+        lon = _dms_to_decimal(gps_info["GPSLongitude"], lon_ref)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("GPS coordinates are outside valid ranges")
         return {
             "latitude": lat,
             "longitude": lon,
             "maps_link": f"https://www.google.com/maps?q={lat},{lon}",
-            "altitude": gps_info.get("GPSAltitude"),
-            "timestamp": gps_info.get("GPSTimeStamp"),
-            "raw": {k: str(v) for k, v in gps_info.items()},
+            "altitude": str(gps_info.get("GPSAltitude")) if gps_info.get("GPSAltitude") is not None else None,
+            "timestamp": str(gps_info.get("GPSTimeStamp")) if gps_info.get("GPSTimeStamp") is not None else None,
+            "raw": {key: str(value) for key, value in gps_info.items()},
         }
-    except (KeyError, ZeroDivisionError, TypeError):
-        return {"error": "GPS tags present but malformed/incomplete", "raw": {k: str(v) for k, v in gps_info.items()}}
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        return {
+            "error": f"GPS tags present but malformed/incomplete: {exc}",
+            "raw": {key: str(value) for key, value in gps_info.items()},
+        }
 
 
 def extract_exif(filepath):
-    """Full EXIF dump via Pillow, human-readable tag names."""
-    result = {}
+    """Extract the main EXIF IFD and GPS IFD using Pillow's public API."""
     try:
-        img = Image.open(filepath)
-        exif_data = img._getexif()
-        if not exif_data:
-            return {"present": False}
+        with Image.open(filepath) as img:
+            if img.width * img.height > 40_000_000:
+                return {"present": False, "error": "Image exceeds the 40-million-pixel metadata inspection limit."}
+            exif_data = img.getexif()
+            if not exif_data:
+                return {"present": False}
+            result = {}
+            for tag_id, value in exif_data.items():
+                tag = TAGS.get(tag_id, tag_id)
+                if tag == "GPSInfo":
+                    continue
+                if isinstance(value, bytes):
+                    value = f"<binary, {len(value)} bytes>"
+                result[tag] = str(value) if not isinstance(value, (int, float, str)) else value
 
-        for tag_id, value in exif_data.items():
-            tag = TAGS.get(tag_id, tag_id)
-            if tag == "GPSInfo":
-                continue  # handled separately
-            # Skip large binary blobs (thumbnails etc.)
-            if isinstance(value, bytes):
-                value = f"<binary, {len(value)} bytes>"
-            result[tag] = value
-
-        result["present"] = True
-        result["gps"] = extract_gps(exif_data)
-        return result
-    except Exception as e:
-        return {"present": False, "error": str(e)}
+            gps_ifd = {}
+            try:
+                gps_ifd = exif_data.get_ifd(ExifTags.IFD.GPSInfo)
+            except (AttributeError, KeyError, TypeError):
+                gps_ifd = {}
+            gps_named = {
+                GPSTAGS.get(tag_id, tag_id): value
+                for tag_id, value in gps_ifd.items()
+            }
+            result["present"] = True
+            result["gps"] = extract_gps(gps_named)
+            result["image_format"] = img.format
+            result["image_size"] = list(img.size)
+            result["image_mode"] = img.mode
+            return result
+    except Exception as exc:
+        return {"present": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def extract_exifread(filepath):
-    """Secondary extraction pass with exifread — catches maker-notes and
-    some tags Pillow misses. Useful for cross-validating (a mismatch between
-    the two libraries' reads can itself indicate a corrupted/edited header)."""
-    with open(filepath, "rb") as f:
-        tags = exifread.process_file(f, details=True)
-    return {str(k): str(v) for k, v in tags.items()}
+    """Independent metadata parser used for cross-reference."""
+    try:
+        with open(filepath, "rb") as stream:
+            tags = exifread.process_file(stream, details=True)
+        return {str(key): str(value) for key, value in tags.items()}
+    except Exception as exc:
+        return {"_extraction_error": f"{type(exc).__name__}: {exc}"}
 
 
 def analyze_image(filepath):
-    """Top-level entry point: returns combined EXIF + GPS + software trace."""
+    """Return EXIF, GPS, parser cross-reference, and advanced screening data."""
     exif = extract_exif(filepath)
     exifread_tags = extract_exifread(filepath)
-
     software = exif.get("Software", exifread_tags.get("Image Software"))
-    datetime_original = exif.get("DateTimeOriginal")
-    datetime_modified = exif.get("DateTime")
+
+    from modules.advanced_image import analyze_advanced_image
 
     return {
         "exif_present": exif.get("present", False),
+        "exif_error": exif.get("error"),
         "camera_make": exif.get("Make"),
         "camera_model": exif.get("Model"),
         "software": software,
-        "datetime_original": datetime_original,
-        "datetime_modified": datetime_modified,
+        "datetime_original": exif.get("DateTimeOriginal"),
+        "datetime_modified": exif.get("DateTime"),
         "gps": exif.get("gps"),
-        "full_exif_pillow": {k: v for k, v in exif.items() if k not in ("gps", "present")},
+        "image_format": exif.get("image_format"),
+        "image_size": exif.get("image_size"),
+        "image_mode": exif.get("image_mode"),
+        "full_exif_pillow": {key: value for key, value in exif.items() if key not in ("gps", "present")},
         "full_exif_exifread": exifread_tags,
+        "advanced_image": analyze_advanced_image(filepath),
     }

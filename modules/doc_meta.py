@@ -1,19 +1,38 @@
-"""
-doc_meta.py — Office/PDF document metadata extraction for authorship &
-timeline-manipulation investigations.
+"""Office and PDF metadata extraction with ZIP-bomb guardrails."""
+from __future__ import annotations
 
-Pulls core properties (author, creator, timestamps, revision/edit-time),
-plus, for DOCX, the `rsid` revision-save IDs which can reveal how many
-distinct editing sessions produced a file — a strong tamper/authorship signal
-that most people don't know exists in the file format.
-"""
-import zipfile
 import re
-from datetime import datetime
+import zipfile
 
+import openpyxl
 import pikepdf
 from docx import Document
-import openpyxl
+
+
+MAX_ARCHIVE_MEMBERS = 20_000
+MAX_ARCHIVE_UNCOMPRESSED = 512 * 1024 * 1024
+MAX_ARCHIVE_MEMBER = 128 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 500
+
+
+def _validate_office_archive(filepath):
+    """Reject pathological OOXML ZIPs before high-level parsers decompress them."""
+    with zipfile.ZipFile(filepath) as archive:
+        members = archive.infolist()
+        if len(members) > MAX_ARCHIVE_MEMBERS:
+            raise ValueError("Office archive contains too many members.")
+        total_size = 0
+        for member in members:
+            if member.file_size > MAX_ARCHIVE_MEMBER:
+                raise ValueError(f"Office archive member is too large: {member.filename[:120]}")
+            total_size += member.file_size
+            if member.file_size and member.compress_size == 0:
+                raise ValueError("Office archive contains an invalid compressed member.")
+            if member.compress_size and member.file_size / member.compress_size > MAX_COMPRESSION_RATIO:
+                raise ValueError(f"Office archive compression ratio exceeds the safety limit: {member.filename[:120]}")
+        if total_size > MAX_ARCHIVE_UNCOMPRESSED:
+            raise ValueError("Office archive exceeds the uncompressed size limit.")
+        return archive.namelist()
 
 
 def analyze_pdf(filepath):
@@ -21,30 +40,28 @@ def analyze_pdf(filepath):
     try:
         with pikepdf.open(filepath) as pdf:
             docinfo = pdf.docinfo
-            meta = {str(k): str(v) for k, v in docinfo.items()} if docinfo else {}
-            out["core_properties"] = meta
-
-            # XMP metadata is a second, independent metadata stream in PDFs.
-            # Comparing it against docinfo catches tools that only scrub one.
+            out["core_properties"] = {str(key): str(value) for key, value in docinfo.items()} if docinfo else {}
             try:
                 xmp = pdf.open_metadata()
                 out["xmp_present"] = bool(xmp)
-                out["xmp"] = {k: str(v) for k, v in dict(xmp).items()} if xmp else {}
-            except Exception:
+                out["xmp"] = {key: str(value) for key, value in dict(xmp).items()} if xmp else {}
+            except Exception as exc:
                 out["xmp_present"] = False
+                out["xmp_error"] = f"{type(exc).__name__}: {exc}"
                 out["xmp"] = {}
-
             out["page_count"] = len(pdf.pages)
             out["is_encrypted"] = pdf.is_encrypted
             out["pdf_version"] = str(pdf.pdf_version)
-    except Exception as e:
-        out["error"] = str(e)
+            out["object_count"] = len(pdf.objects)
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
 def analyze_docx(filepath):
     out = {"type": "docx"}
     try:
+        members = _validate_office_archive(filepath)
         doc = Document(filepath)
         cp = doc.core_properties
         out["core_properties"] = {
@@ -59,59 +76,63 @@ def analyze_docx(filepath):
             "comments": cp.comments,
             "category": cp.category,
         }
-
-        # rsid extraction — DOCX stores "revision save IDs" in settings.xml,
-        # one new ID gets minted roughly each time the file is saved in a
-        # new editing session. Counting distinct rsids gives a rough lower
-        # bound on how many edit sessions built the document — useful for
-        # spotting "written in one sitting right before submission" vs a
-        # document with a genuine multi-day drafting history.
-        with zipfile.ZipFile(filepath) as z:
-            if "word/settings.xml" in z.namelist():
-                settings_xml = z.read("word/settings.xml").decode("utf-8", errors="ignore")
-                rsids = set(re.findall(r'w:rsid w:val="([0-9A-Fa-f]{8})"', settings_xml))
-                out["distinct_rsid_count"] = len(rsids)
-            else:
-                out["distinct_rsid_count"] = None
-
+        if "word/settings.xml" in members:
+            with zipfile.ZipFile(filepath) as archive:
+                settings_xml = archive.read("word/settings.xml").decode("utf-8", errors="replace")
+            rsids = set(re.findall(r'w:rsid(?:Root)?\s+w:val="([0-9A-Fa-f]{8})"', settings_xml))
+            out["distinct_rsid_count"] = len(rsids)
+        else:
+            out["distinct_rsid_count"] = None
         out["author_vs_last_modified_by_mismatch"] = (
             cp.author != cp.last_modified_by if cp.author and cp.last_modified_by else None
         )
-    except Exception as e:
-        out["error"] = str(e)
+        out["archive_member_count"] = len(members)
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
 def analyze_xlsx(filepath):
     out = {"type": "xlsx"}
     try:
-        wb = openpyxl.load_workbook(filepath, read_only=True)
-        props = wb.properties
-        out["core_properties"] = {
-            "creator": props.creator,
-            "last_modified_by": props.lastModifiedBy,
-            "created": str(props.created) if props.created else None,
-            "modified": str(props.modified) if props.modified else None,
-            "title": props.title,
-            "subject": props.subject,
-            "category": props.category,
-        }
-        out["author_vs_last_modified_by_mismatch"] = (
-            props.creator != props.lastModifiedBy if props.creator and props.lastModifiedBy else None
+        members = _validate_office_archive(filepath)
+        workbook = openpyxl.load_workbook(
+            filepath, read_only=True, keep_links=False, data_only=False
         )
-    except Exception as e:
-        out["error"] = str(e)
+        try:
+            props = workbook.properties
+            creator = props.creator
+            last_modified_by = props.lastModifiedBy
+            out["core_properties"] = {
+                "creator": creator,
+                "last_modified_by": last_modified_by,
+                "created": str(props.created) if props.created else None,
+                "modified": str(props.modified) if props.modified else None,
+                "title": props.title,
+                "subject": props.subject,
+                "category": props.category,
+            }
+            out["sheet_names"] = workbook.sheetnames
+            out["sheet_count"] = len(workbook.sheetnames)
+            out["has_vba_project"] = "xl/vbaProject.bin" in members
+            out["has_external_links"] = any(name.startswith("xl/externalLinks/") for name in members)
+        finally:
+            workbook.close()
+        out["author_vs_last_modified_by_mismatch"] = (
+            creator != last_modified_by if creator and last_modified_by else None
+        )
+        out["archive_member_count"] = len(members)
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
 def analyze_document(filepath):
-    """Dispatch on extension."""
-    ext = filepath.lower().rsplit(".", 1)[-1] if "." in filepath else ""
-    if ext == "pdf":
+    extension = filepath.lower().rsplit(".", 1)[-1] if "." in filepath else ""
+    if extension == "pdf":
         return analyze_pdf(filepath)
-    elif ext == "docx":
+    if extension == "docx":
         return analyze_docx(filepath)
-    elif ext in ("xlsx", "xlsm"):
+    if extension in {"xlsx", "xlsm"}:
         return analyze_xlsx(filepath)
-    else:
-        return {"type": ext, "error": "unsupported document type for this module"}
+    return {"type": extension, "error": "Unsupported document type."}
