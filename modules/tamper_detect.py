@@ -11,7 +11,7 @@ tamper_detect.py — Heuristic engine for:
 Each check returns a finding dict: {check, severity, detail}.
 Severity: info | low | medium | high
 """
-from datetime import datetime, timezone
+from datetime import datetime
 import re
 
 
@@ -36,12 +36,26 @@ def _parse_dt(value):
     for fmt in formats:
         try:
             dt = datetime.strptime(cleaned_pdf if fmt.startswith("D:") else cleaned, fmt)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+            # Preserve naive timestamps: EXIF/Office local times often have no
+            # timezone. Do not silently reinterpret them as UTC.
             return dt
         except ValueError:
             continue
     return None
+
+
+def _is_earlier(left, right):
+    """Compare timestamps only when their timezone-awareness is compatible."""
+    if (left.tzinfo is None) != (right.tzinfo is None):
+        return False
+    return left < right
+
+
+def _delta_seconds(left, right):
+    """Return an absolute delta, or None when timezone context is unknown."""
+    if (left.tzinfo is None) != (right.tzinfo is None):
+        return None
+    return abs((left - right).total_seconds())
 
 
 def check_image_tampering(image_analysis, fs_meta):
@@ -51,7 +65,7 @@ def check_image_tampering(image_analysis, fs_meta):
     if not exif_present:
         findings.append({
             "check": "EXIF presence",
-            "severity": "medium",
+            "severity": "low",
             "detail": "No EXIF data found. Modern camera/phone photos almost always "
                       "carry EXIF — its total absence in an otherwise normal-looking "
                       "photo is a classic sign of metadata stripping (e.g. re-saved "
@@ -72,27 +86,27 @@ def check_image_tampering(image_analysis, fs_meta):
             if any(e in str(software).lower() for e in editors):
                 findings.append({
                     "check": "Editing software signature",
-                    "severity": "high",
-                    "detail": f"Software tag indicates the image passed through an editor: '{software}'. "
-                              "Does not by itself prove malicious tampering, but flags the file for "
-                              "closer pixel-level forensic review (ELA, clone detection, etc.)."
+                    "severity": "low",
+                    "detail": f"Software tag indicates the image may have passed through an editor: '{software}'. "
+                              "Editing software is common in legitimate workflows and is not evidence "
+                              "of malicious manipulation by itself; consider independent pixel-level review."
                 })
 
         dt_orig = _parse_dt(image_analysis.get("datetime_original"))
         dt_mod = _parse_dt(image_analysis.get("datetime_modified"))
-        if dt_orig and dt_mod and dt_mod < dt_orig:
+        if dt_orig and dt_mod and _is_earlier(dt_mod, dt_orig):
             findings.append({
                 "check": "Internal timestamp consistency",
-                "severity": "high",
-                "detail": f"DateTimeModified ({dt_mod}) is EARLIER than DateTimeOriginal "
-                          f"({dt_orig}). This is logically impossible under normal "
-                          "camera operation and strongly suggests manual metadata editing."
+                "severity": "medium",
+                "detail": f"DateTime ({dt_mod}) predates DateTimeOriginal ({dt_orig}). This is a timestamp "
+                          "anomaly; clock settings, tag semantics, timezone context, or metadata "
+                          "rewriting may explain it. Corroborate with independent evidence."
             })
 
         fs_modified = _parse_dt(fs_meta.get("fs_modified"))
         if dt_mod and fs_modified:
-            delta = abs((fs_modified - dt_mod).total_seconds())
-            if delta > 300:  # >5 min drift
+            delta = _delta_seconds(fs_modified, dt_mod)
+            if delta is not None and delta > 300:  # >5 min drift
                 findings.append({
                     "check": "Embedded vs filesystem timestamp drift",
                     "severity": "medium",
@@ -126,7 +140,7 @@ def check_document_tampering(doc_analysis, fs_meta):
         if docinfo_empty and xmp_present:
             findings.append({
                 "check": "Dual-metadata-stream mismatch",
-                "severity": "high",
+                "severity": "medium",
                 "detail": "PDF DocInfo dictionary is empty/scrubbed but an XMP metadata "
                           "stream is still present. Most scrubbing tools clear only one "
                           "of the two metadata locations PDFs carry — this asymmetry is "
@@ -135,7 +149,7 @@ def check_document_tampering(doc_analysis, fs_meta):
         elif docinfo_empty and not xmp_present:
             findings.append({
                 "check": "Metadata presence",
-                "severity": "medium",
+                "severity": "low",
                 "detail": "Both DocInfo and XMP metadata are empty/absent. Could be a "
                           "cleanly-generated file from certain tools, or a fully scrubbed "
                           "document — cross-check against filesystem timestamps and "
@@ -144,12 +158,12 @@ def check_document_tampering(doc_analysis, fs_meta):
 
         created = _parse_dt(props.get("CreationDate") or props.get("/CreationDate"))
         modified = _parse_dt(props.get("ModDate") or props.get("/ModDate"))
-        if created and modified and modified < created:
+        if created and modified and _is_earlier(modified, created):
             findings.append({
                 "check": "Internal timestamp consistency",
-                "severity": "high",
-                "detail": f"ModDate ({modified}) predates CreationDate ({created}) — "
-                          "logically inconsistent, indicates manual metadata editing."
+                "severity": "medium",
+                "detail": f"ModDate ({modified}) predates CreationDate ({created}). This is an anomaly that "
+                          "requires validation against document history, timezone context, and source clocks."
             })
 
     elif doc_analysis.get("type") in ("docx", "xlsx"):
@@ -166,13 +180,12 @@ def check_document_tampering(doc_analysis, fs_meta):
 
         created = _parse_dt(props.get("created"))
         modified = _parse_dt(props.get("modified"))
-        if created and modified and modified < created:
+        if created and modified and _is_earlier(modified, created):
             findings.append({
                 "check": "Internal timestamp consistency",
-                "severity": "high",
-                "detail": f"Modified date ({modified}) predates Created date ({created}) — "
-                          "logically inconsistent, suggests direct metadata field editing "
-                          "(e.g. via a script or hex editor) rather than normal app usage."
+                "severity": "medium",
+                "detail": f"Modified date ({modified}) predates Created date ({created}). Clock differences, "
+                          "timezone handling, file migration, or direct metadata changes may explain it."
             })
 
         if doc_analysis.get("type") == "docx":
@@ -198,7 +211,7 @@ def check_document_tampering(doc_analysis, fs_meta):
         if not props.get("created") and not props.get("modified"):
             findings.append({
                 "check": "Metadata presence",
-                "severity": "medium",
+                "severity": "low",
                 "detail": "Created/Modified core properties are both empty — unusual for "
                           "natively-produced Office files and consistent with metadata "
                           "having been programmatically cleared."
@@ -208,8 +221,8 @@ def check_document_tampering(doc_analysis, fs_meta):
     fs_modified = _parse_dt(fs_meta.get("fs_modified"))
     embedded_modified = _parse_dt(props.get("modified") or props.get("ModDate") or props.get("/ModDate"))
     if fs_modified and embedded_modified:
-        delta = abs((fs_modified - embedded_modified).total_seconds())
-        if delta > 300:
+        delta = _delta_seconds(fs_modified, embedded_modified)
+        if delta is not None and delta > 300:
             findings.append({
                 "check": "Embedded vs filesystem timestamp drift",
                 "severity": "medium",
@@ -231,80 +244,90 @@ EXPECTED_COOCCURRING_SEGMENTS = {"EXIF", "MakerNotes", "XMP"}
 
 
 def check_exiftool_tampering(deep_meta):
-    """Heuristics specific to ExifTool's grouped/segmented output — this is
-    where selective anti-forensic scrubbing (wiping one metadata segment but
-    not others) gets caught, which single-library extraction can't see."""
-    findings = []
+    """Inspect ExifTool groups without assuming optional segments must exist.
 
+    ExifTool group names vary by format, camera vendor, and metadata family.
+    EXIF, MakerNotes, and XMP are not universally co-occurring; absence alone
+    must never be labelled evidence of a scrub operation.
+    """
+    findings = []
     if not deep_meta.get("available"):
         findings.append({
             "check": "ExifTool deep scan",
             "severity": "info",
-            "detail": f"ExifTool deep scan unavailable: {deep_meta.get('error', 'unknown reason')}"
+            "detail": f"Deep scan unavailable: {deep_meta.get('error', 'unknown reason')}. "
+                      "The file was not evaluated by ExifTool.",
         })
         return findings
 
-    raw_segments = set(deep_meta.get("present_segments", []))
-    # ExifTool's -G1 splits XMP into namespace sub-groups (XMP-dc, XMP-xmp,
-    # XMP-x, XMP-photoshop, ...) rather than one flat "XMP" group. Normalize
-    # those down to "XMP" so the co-occurrence check isn't fooled by that
-    # sub-grouping into thinking XMP is absent when it's actually present.
-    segments = set()
-    for seg in raw_segments:
-        segments.add("XMP" if seg.startswith("XMP") else seg)
-
-    relevant = EXPECTED_COOCCURRING_SEGMENTS & segments
-    missing = EXPECTED_COOCCURRING_SEGMENTS - segments
-
-    if relevant and missing:
-        findings.append({
-            "check": "Selective metadata segment scrubbing",
-            "severity": "high",
-            "detail": f"Metadata segment(s) present: {', '.join(sorted(relevant))}. "
-                      f"Segment(s) completely absent: {', '.join(sorted(missing))}. "
-                      "Camera/phone-originated files typically carry EXIF, MakerNotes, "
-                      "and often XMP together. A clean total absence of only some "
-                      "segments — rather than the file having none at all — is "
-                      "consistent with a targeted scrub of specific metadata "
-                      "(e.g. 'exiftool -exif:all=') rather than natural absence."
-        })
+    groups = deep_meta.get("grouped_metadata", {})
+    segments = set(deep_meta.get("present_segments", []))
+    normalized = set()
+    for segment in segments:
+        upper = str(segment).upper()
+        if upper.startswith("XMP"):
+            normalized.add("XMP")
+        elif upper in {"IFD0", "IFD1", "EXIFIFD", "GPS", "INTEROPIFD", "SUBIFD", "EXIF"}:
+            normalized.add("EXIF")
+        elif "MAKERNOTE" in upper:
+            normalized.add("MakerNotes")
 
     if not segments:
         findings.append({
             "check": "Metadata segment presence",
+            "severity": "info",
+            "detail": "No grouped metadata segments were returned. This may be normal "
+                      "for screenshots, transcoded media, or formats with sparse metadata; "
+                      "segment absence is not proof of scrubbing.",
+        })
+
+    # Compare repeated capture/creation timestamps across containers. Conflicts
+    # are useful leads, but differing semantics/timezones may explain them.
+    timestamp_tags = {
+        "DateTimeOriginal", "CreateDate", "MediaCreateDate", "TrackCreateDate",
+        "CreationDate", "DateTimeDigitized",
+    }
+    timestamp_values = []
+    for segment, tags in groups.items():
+        for tag, value in tags.items():
+            if tag in timestamp_tags and value not in (None, ""):
+                parsed = _parse_dt(value)
+                if parsed is not None:
+                    timestamp_values.append((f"{segment}:{tag}", parsed))
+    conflicts = []
+    for index, (left_name, left_value) in enumerate(timestamp_values):
+        for right_name, right_value in timestamp_values[index + 1:]:
+            delta = _delta_seconds(left_value, right_value)
+            if delta is not None and delta > 120:
+                conflicts.append(f"{left_name} vs {right_name}: {int(delta)} seconds")
+    if conflicts:
+        findings.append({
+            "check": "Cross-segment timestamp disagreement",
             "severity": "medium",
-            "detail": "No recognizable metadata segments found at all via deep scan. "
-                      "Could indicate a fully stripped file, a screenshot, or a "
-                      "format that never carries rich metadata — cross-check file "
-                      "type expectations."
+            "detail": "ExifTool returned capture/creation timestamps that differ by more "
+                      "than two minutes: " + "; ".join(conflicts[:8]) + ". Confirm tag "
+                      "semantics, timezone context, and device behavior before drawing conclusions.",
         })
 
     serials = deep_meta.get("serial_numbers_found", {})
     if serials:
-        detail = "; ".join(f"{k} = {v}" for k, v in serials.items())
+        detail = "; ".join(f"{key} = {value}" for key, value in serials.items())
         findings.append({
-            "check": "Device serial number recovered",
+            "check": "Device identifier metadata recovered",
             "severity": "info",
-            "detail": f"Serial number tag(s) found: {detail}. This can be used to "
-                      "attribute the file to a specific physical device if a "
-                      "reference device is later seized/examined for comparison."
+            "detail": f"Device-identifying tag(s) found: {detail}. Treat serials as "
+                      "potential leads and corroborate against a known reference device.",
         })
 
     gps = deep_meta.get("gps_found", {})
-    non_exif_gps = {k: v for k, v in gps.items() if not k.startswith("EXIF:") and not k.startswith("GPS:")}
-    if non_exif_gps:
-        detail = "; ".join(f"{k} = {v}" for k, v in non_exif_gps.items())
+    if gps:
         findings.append({
-            "check": "GPS data in non-standard segment",
-            "severity": "medium",
-            "detail": f"GPS data found outside the classic EXIF:GPS segment: {detail}. "
-                      "Common in video containers (QuickTime/Keys) — tools that scrub "
-                      "only EXIF GPS tags will miss this, so it's worth checking "
-                      "specifically when EXIF-level GPS looks absent."
+            "check": "GPS metadata recovered across containers",
+            "severity": "info",
+            "detail": f"GPS-related values were recovered from {len(gps)} tag(s). "
+                      "Container-specific GPS may be missed by tools that inspect only EXIF.",
         })
-
     return findings
-
 
 SEVERITY_ORDER = {"high": 3, "medium": 2, "low": 1, "info": 0}
 

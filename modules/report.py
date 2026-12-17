@@ -54,7 +54,7 @@ def _findings_html(findings):
         color = SEVERITY_COLOR.get(f["severity"], "#999")
         out += (
             f'<div class="finding" style="border-left-color:{color}">'
-            f'<div class="sev" style="color:{color}">{f["severity"]}</div>'
+            f'<div class="sev" style="color:{color}">{html.escape(str(f["severity"]))}</div>'
             f'<strong>{html.escape(f["check"])}</strong>'
             f'<p style="margin:6px 0 0 0;">{html.escape(f["detail"])}</p>'
             f'</div>'
@@ -62,7 +62,7 @@ def _findings_html(findings):
     return out
 
 
-def generate_report(evidence_record, module_type, module_analysis, findings, overall_severity, overall_summary, examiner="", case_id=""):
+def generate_report(evidence_record, module_type, module_analysis, findings, overall_severity, overall_summary, examiner="", case_id="", integrity_check=None):
     """Build the full HTML report string for one evidence file."""
     color = SEVERITY_COLOR.get(overall_severity, "#999")
     generated_at = datetime.now(timezone.utc).isoformat()
@@ -75,7 +75,7 @@ def generate_report(evidence_record, module_type, module_analysis, findings, ove
             <div class="case-block">
               <h2>GPS / Geolocation</h2>
               {_table({"Latitude": gps.get("latitude"), "Longitude": gps.get("longitude"), "Altitude": gps.get("altitude")})}
-              <p>Map reference: <a class="gps-link" href="{gps['maps_link']}" target="_blank">{gps['maps_link']}</a></p>
+              <p>Map reference: <a class="gps-link" href="{html.escape(str(gps['maps_link']), quote=True)}" target="_blank" rel="noopener noreferrer">{html.escape(str(gps['maps_link']))}</a></p>
             </div>"""
 
     core_props_block = ""
@@ -105,6 +105,54 @@ def generate_report(evidence_record, module_type, module_analysis, findings, ove
               "Date/Time Modified": module_analysis.get("datetime_modified"),
           })}
         </div>"""
+
+    advanced = module_analysis.get("advanced_image", {})
+    ela = advanced.get("ela", {}) if isinstance(advanced, dict) else {}
+    perceptual = advanced.get("perceptual_hash", {}) if isinstance(advanced, dict) else {}
+    advanced_block = ""
+    if ela.get("available") or perceptual.get("available"):
+        advanced_block = f"""
+        <div class="case-block">
+          <h2>Advanced Image Screening</h2>
+          {_table({
+              "Perceptual Hash": perceptual.get("value") if perceptual.get("available") else None,
+              "Hash Algorithm": perceptual.get("algorithm"),
+              "ELA Method": ela.get("method"),
+              "ELA Recompression Quality": ela.get("recompression_quality"),
+              "ELA Mean Absolute Difference": ela.get("mean_absolute_difference"),
+              "ELA RGB Mean Difference": ela.get("mean_absolute_difference_rgb"),
+              "Image Dimensions": f"{ela.get('width')} × {ela.get('height')}" if ela.get("available") else None,
+          })}
+          <p style="font-size:12px;color:#777;">{html.escape(str(ela.get('interpretation', 'Perceptual hashes are similarity triage aids, not identity proofs.')))}</p>
+        </div>"""
+
+    signature = module_analysis.get("file_signature", {})
+    signature_block = ""
+    if signature:
+        signature_block = f"""
+        <div class="case-block">
+          <h2>File Signature Validation</h2>
+          {_table({
+              "Filename Extension": signature.get("extension"),
+              "Detected Format": signature.get("detected_format"),
+              "Signature Evidence": signature.get("signature_detail"),
+              "Extension Matches Signature": signature.get("extension_matches_signature"),
+          })}
+        </div>"""
+
+    integrity = integrity_check or module_analysis.get("integrity_verification", {})
+    integrity_state = "MATCH" if integrity.get("matches") else "MISMATCH / NOT VERIFIED"
+    integrity_block = f"""
+    <div class="case-block">
+      <h2>Post-Analysis Integrity Verification</h2>
+      {_table({
+          "Result": integrity_state,
+          "Algorithms Checked": ", ".join(integrity.get("algorithms_checked", [])),
+          "Mismatches": ", ".join(integrity.get("mismatches", [])) or "None",
+          "Verified At (UTC)": integrity.get("verified_at"),
+      })}
+      <p style="font-size:12px;color:#777;">A matching digest establishes bit-level consistency only for the checked interval; it does not independently establish provenance, authenticity, or legal admissibility.</p>
+    </div>"""
 
     deep = module_analysis.get("exiftool_deep_scan", {})
     exiftool_block = ""
@@ -180,6 +228,8 @@ def generate_report(evidence_record, module_type, module_analysis, findings, ove
       <tr><th>MD5</th><td class="hash">{evidence_record['hashes']['md5']}</td></tr>
       <tr><th>SHA1</th><td class="hash">{evidence_record['hashes']['sha1']}</td></tr>
       <tr><th>SHA256</th><td class="hash">{evidence_record['hashes']['sha256']}</td></tr>
+      <tr><th>SHA512</th><td class="hash">{evidence_record['hashes'].get('sha512', 'not recorded')}</td></tr>
+      <tr><th>Acquisition ID</th><td class="hash">{html.escape(str(evidence_record.get('acquisition_id', 'not recorded')))}</td></tr>
     </table>
     <p style="font-size:12px;color:#777;margin-top:10px;">
       Hashes computed at acquisition time, prior to analysis. Re-hash the
@@ -188,7 +238,10 @@ def generate_report(evidence_record, module_type, module_analysis, findings, ove
     </p>
   </div>
 
+  {integrity_block}
+  {signature_block}
   {image_props_block}
+  {advanced_block}
   {gps_block}
   {core_props_block}
   {exiftool_block}

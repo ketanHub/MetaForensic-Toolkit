@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metaforensic-toolkit"
+version = "1.0.0"
+description = "Metadata forensics, evidence integrity verification, and image screening"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "Pillow>=10.2,<14",
+  "ExifRead>=3.0,<4",
+  "python-docx>=1.1,<2",
+  "pikepdf>=9,<11",
+  "openpyxl>=3.1,<4",
+  "Flask>=3.0,<4",
+  "pillow-heif>=0.16,<2",
+]
+
+[project.optional-dependencies]
+server = ["gunicorn>=22,<24"]
+dev = ["pytest>=8,<10", "ruff>=0.9,<1", "pip-audit>=2.7,<3"]
+
+[project.scripts]
+metaforensic = "main:main"
+
+[tool.setuptools]
+py-modules = ["main", "app"]
+
+[tool.setuptools.packages.find]
+include = ["modules*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+ignore = ["E501"]
